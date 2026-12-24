@@ -4,7 +4,7 @@
 
 - 스택: Java 21, Spring Boot 4.2.x, Spring Security/JWT, JPA, Bean Validation, Flyway, OpenAPI, Actuator, Gradle Wrapper, PostgreSQL.
 - 계약: [설계 문서](https://github.com/one-project-foodorder/docs)의 FEATURES.md, ERD.md, API.md, TEST_PLAN.md.
-- 현재 단계: 초기화 준비. Spring Boot 프로젝트 및 Gradle Wrapper 미생성. 실제 초기화 후 실행·테스트 명령 기록.
+- 현재 단계: Spring Boot 4.2.0 프로젝트와 초기 보안·테스트 소스 작성, Gradle Wrapper 9.8.2 생성, Mac 일반 터미널에서 빌드 및 초기 테스트 3/3 통과. 서비스 기능은 미구현.
 - 테스트: JUnit 6/Spring, Testcontainers PostgreSQL 18, Local DB 완전 분리. PG 실제 결제 금지.
 
 - 기본 Java 패키지: `com.foodorder`. 직접 실행 포트: `127.0.0.1:8080`. 개발 DB: `127.0.0.1:5433` (컨테이너 5432). 정확한 의존성 패치 및 이미지 태그는 초기화에서 고정한다.
@@ -12,7 +12,7 @@
 ## 프로젝트별 Java 버전
 
 - `build.gradle`의 Java Toolchain은 Java 21 LTS를 지정한다. 시스템 기본 Java는 변경하지 않는다.
-- Mac mini ARM64의 JDK 21.0.12.1 (java 및 javac) 직접 실행 확인. Gradle Wrapper와 Spring Boot 의존성은 아직 생성하지 않았으므로 실제 Gradle Toolchain/빌드 검증은 초기화 후 수행한다.
+- Mac mini ARM64의 JDK 21.0.12.1 (java 및 javac) 직접 실행 확인. Gradle Wrapper 생성 및 체크섬 확인 완료. 일반 터미널 빌드와 Testcontainers 자동 테스트 통과 확인.
 - Windows에서도 설치된 Java 21 JDK를 사용한다. 구체 설치 경로/패치 버전은 Windows 장치에서 확인하고 저장소에 절대 경로를 하드코딩하지 않는다.
 
 macOS에서 백엔드 루트의 전용 하위 셸로 Java 21 확인(다른 터미널/프로젝트에 영향 없음):
@@ -34,3 +34,12 @@ Gradle Wrapper 생성 이후 동일한 하위 셸에서 `./gradlew --version`, `
 - `.gitattributes`로 일반 텍스트와 Unix용 `gradlew`는 LF, Windows용 `gradlew.bat`은 CRLF로 유지한다. Wrapper JAR는 바이너리로 처리한다.
 - Wrapper 생성 시 `gradlew` 실행 권한을 Git에 기록한다. Windows에서는 `gradlew.bat`, macOS에서는 `./gradlew`를 사용한다.
 - Gradle 캐시와 빌드 산출물은 OS마다 별도로 생성한다. Java 21 Toolchain 실제 선택 및 Testcontainers/Docker 연결은 각 OS에서 검증한다.
+
+## 초기 실행 및 보안 경계
+
+- Gradle Wrapper 9.8.2를 공식 체크섬과 함께 생성 후 `./gradlew build` (Windows: `gradlew.bat build`). Testcontainers는 격리 DB를 사용하며 Docker 미연결 시 테스트는 실패로 기록한다.
+- 기본 진입점은 Actuator `/actuator/health`만 허용한다. 아직 서비스 인증/API를 구현하지 않았고 Swagger도 비활성 상태이다. 실제 도메인 테이블은 첫 Flyway 마이그레이션 작업에서 구현한다.
+- `FOODORDER_DB_URL`, `FOODORDER_DB_USER`, `FOODORDER_DB_PASSWORD` 환경변수를 지정해야 직접 실행할 수 있다. 개발 DB URL은 `jdbc:postgresql://127.0.0.1:5433/foodorder`. 통합 Compose는 자체 DB에 연결한다.
+- 빌드 결과 `build/libs/foodorder-backend.jar`를 로컬 통합 Compose에서 읽기 전용 사용한다.
+
+2026-12-24 검증: `BootstrapTest` 1개 및 `BootstrapIntegrationTest` 2개(격리 PostgreSQL 연결/health, 미구현 API 접근 차단) 모두 통과; 실패/오류/건너뜀 0개. Wrapper JAR의 SHA-256은 공식 값과 일치했다. 실제 도메인 기능 테스트와 Windows 실행은 미수행.
