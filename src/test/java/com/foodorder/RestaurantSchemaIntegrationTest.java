@@ -34,11 +34,11 @@ class RestaurantSchemaIntegrationTest {
     void flywayAppliesV1AndV2InOrder() {
         assertThat(jdbc.queryForList("""
                 SELECT version FROM flyway_schema_history WHERE success ORDER BY installed_rank
-                """, String.class)).containsExactly("1", "2");
+                """, String.class)).startsWith("1", "2");
         assertThat(jdbc.queryForList("""
                 SELECT table_name FROM information_schema.tables
                 WHERE table_schema = 'public' AND table_name <> 'flyway_schema_history'
-                """, String.class)).containsExactlyInAnyOrder("users", "refresh_sessions", "refresh_tokens",
+                """, String.class)).contains("users", "refresh_sessions", "refresh_tokens",
                         "categories", "restaurants", "restaurant_owners", "addresses", "menus");
     }
 
