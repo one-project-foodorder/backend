@@ -1,0 +1,30 @@
+spring:
+  application:
+    name: foodorder-backend
+  datasource:
+    url: ${FOODORDER_DB_URL}
+    username: ${FOODORDER_DB_USER}
+    password: ${FOODORDER_DB_PASSWORD}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+  flyway:
+    enabled: true
+    clean-disabled: true
+server:
+  address: ${FOODORDER_BIND_ADDRESS:127.0.0.1}
+  port: 8080
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
