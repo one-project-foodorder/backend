@@ -1,0 +1,10 @@
+// 프로젝트별 Java 버전 설정. Spring Boot 플러그인/의존성/Gradle Wrapper는 초기화 단계에서 확정 및 추가한다.
+plugins {
+    id 'java'
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
