@@ -1,0 +1,24 @@
+# Gradle / compiler output
+.gradle/
+build/
+out/
+*.class
+*.log
+!gradle/wrapper/gradle-wrapper.jar
+# Local configuration / credentials
+.env
+.env.*
+!.env.example
+application-local.yml
+application-local.yaml
+application-local.properties
+*.pem
+*.key
+*.p12
+*.jks
+# IDE / OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
