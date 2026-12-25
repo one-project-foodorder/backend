@@ -51,12 +51,8 @@ public class LoginService {
         @Override public String toString() { return "Input[redacted]"; }
     }
 
-    public record Result(User user, String accessToken, String refreshToken, Instant expiresAt) {
-        @Override public String toString() { return "Result[redacted]"; }
-    }
-
     @Transactional
-    public Result login(JsonNode body) {
+    public AuthGrant login(JsonNode body) {
         if (body == null || !body.isObject()) {
             throw ApiException.invalidField("body", "JSON 객체가 필요합니다.");
         }
@@ -85,6 +81,6 @@ public class LoginService {
         var session = sessions.saveAndFlush(RefreshSession.start(user.getId(), now, now.plus(Duration.ofDays(7))));
         String refresh = refreshTokens.issue();
         tokens.save(RefreshToken.issue(session.getId(), refreshTokens.digest(refresh), null, now, session.getExpiresAt()));
-        return new Result(user, accessTokens.issue(session, now), refresh, session.getExpiresAt());
+        return new AuthGrant(user, accessTokens.issue(session, now), refresh, session.getExpiresAt());
     }
 }

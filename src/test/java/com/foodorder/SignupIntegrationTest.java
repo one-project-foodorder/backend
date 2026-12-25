@@ -55,6 +55,9 @@ class SignupIntegrationTest {
     @Autowired org.springframework.security.oauth2.jwt.JwtDecoder jwtDecoder;
     @Autowired org.springframework.security.oauth2.jwt.JwtEncoder jwtEncoder;
     @Autowired com.foodorder.auth.service.RefreshTokenCodec refreshCodec;
+    @Autowired com.foodorder.auth.service.RefreshService refreshService;
+    @org.springframework.test.context.bean.override.mockito.MockitoSpyBean
+    com.foodorder.auth.service.AccessTokens accessIssuer;
 
     private static final String ORIGIN = "http://127.0.0.1:8080";
     private static final String PASSWORD = "fixture-only-비밀번호";
@@ -215,7 +218,7 @@ class SignupIntegrationTest {
         String repeated = "{\"email\":\"" + email + "\",\"email\":\"" + email + "\",\"password\":\"" + PASSWORD + "\",\"nickname\":\"테스트\"}";
         signup(c, ORIGIN, 8080, repeated).andExpect(status().isBadRequest());
         assertThat(count(email)).isZero();
-        mvc.perform(target(post("/api/auth/refresh"), 8080).session(c.session())
+        mvc.perform(target(post("/api/auth/logout"), 8080).session(c.session())
                         .header("Origin", ORIGIN).header("X-CSRF-Token", c.token())
                         .contentType(MediaType.APPLICATION_JSON).content(body(email, PASSWORD, "테스트")))
                 .andExpect(status().isForbidden());
@@ -317,6 +320,189 @@ class SignupIntegrationTest {
             mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + access))
                     .andExpect(status().isForbidden()).andExpect(jsonPath("$.error.reason").value("ACCOUNT_INACTIVE"));
         }
+    }
+
+    @Test
+    void refreshRotatesSameSessionAndPreservesAbsoluteExpiry() throws Exception {
+        String email = register();
+        var first = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        String oldRefresh = refreshValue(first);
+        String oldAccess = access(first);
+        var original = jwtDecoder.decode(oldAccess);
+        UUID sid = UUID.fromString(original.getClaimAsString("sid"));
+        var absolute = jdbc.queryForObject("SELECT expires_at FROM refresh_sessions WHERE id=?",
+                java.time.OffsetDateTime.class, sid);
+        var csrf = csrf(8080);
+        var second = refresh(csrf, oldRefresh).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.accessTokenExpiresInSeconds").value(900))
+                .andExpect(jsonPath("$.data.refreshToken").doesNotExist()).andReturn();
+        String nextRefresh = refreshValue(second);
+        String nextAccess = access(second);
+        org.junit.jupiter.api.Assertions.assertTrue(!oldRefresh.equals(nextRefresh), "Refresh rotation");
+        org.junit.jupiter.api.Assertions.assertTrue(!oldAccess.equals(nextAccess), "New access JWT");
+        var updated = jwtDecoder.decode(nextAccess);
+        assertThat(updated.getClaimAsString("sid")).isEqualTo(sid.toString());
+        assertThat(updated.getSubject()).isEqualTo(original.getSubject());
+        assertThat(jdbc.queryForObject("SELECT expires_at FROM refresh_sessions WHERE id=?", java.time.OffsetDateTime.class, sid)).isEqualTo(absolute);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refresh_tokens WHERE session_id=? AND consumed_at IS NULL AND revoked_at IS NULL", Long.class, sid)).isEqualTo(1L);
+        assertThat(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM refresh_tokens n JOIN refresh_tokens p ON p.id=n.previous_token_id
+                WHERE n.session_id=? AND p.consumed_at IS NOT NULL AND n.expires_at=p.expires_at
+                AND n.token_hash=? AND p.token_hash=?
+                """, Long.class, sid, refreshCodec.digest(nextRefresh), refreshCodec.digest(oldRefresh))).isEqualTo(1L);
+        assertThat(jdbc.queryForObject("SELECT last_used_at IS NOT NULL FROM refresh_sessions WHERE id=?", Boolean.class, sid)).isTrue();
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + nextAccess)).andExpect(status().isOk());
+        // The first Access is still valid until expiration unless the session is revoked.
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + oldAccess)).andExpect(status().isOk());
+        refresh(csrf, nextRefresh).andExpect(status().isOk()); // existing CSRF session remains usable
+    }
+
+    @Test
+    void reuseRevokesWholeSessionButNotAnotherLogin() throws Exception {
+        String email = register();
+        var first = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        var other = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        String oldRefresh = refreshValue(first);
+        var csrf = csrf(8080);
+        var next = refresh(csrf, oldRefresh).andExpect(status().isOk()).andReturn();
+        refresh(csrf, oldRefresh).andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error.reason").value("SESSION_REVOKED"))
+                .andExpect(r -> org.junit.jupiter.api.Assertions.assertTrue(
+                        r.getResponse().getHeader("Set-Cookie").contains("Max-Age=0"), "Refresh cookie cleared"));
+        UUID sid = UUID.fromString(jwtDecoder.decode(access(first)).getClaimAsString("sid"));
+        assertThat(jdbc.queryForObject("SELECT revoke_reason FROM refresh_sessions WHERE id=?", String.class, sid)).isEqualTo("TOKEN_REUSE");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refresh_tokens WHERE session_id=? AND consumed_at IS NULL AND revoked_at IS NULL", Long.class, sid)).isZero();
+        for (String access : new String[]{access(first), access(next)}) {
+            mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + access))
+                    .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.error.reason").value("SESSION_REVOKED"));
+        }
+        refresh(csrf, refreshValue(next)).andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error.reason").value("SESSION_REVOKED"));
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + access(other))).andExpect(status().isOk());
+        refresh(csrf(8080), refreshValue(other)).andExpect(status().isOk());
+    }
+
+    @Test
+    void simultaneousRefreshAllowsOneRotationAndThenRevokesSession() throws Exception {
+        String email = register();
+        var initial = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        String raw = refreshValue(initial);
+        UUID sid = UUID.fromString(jwtDecoder.decode(access(initial)).getClaimAsString("sid"));
+        Csrf csrf1 = csrf(8080), csrf2 = csrf(8080);
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            java.util.concurrent.Callable<Integer> one = () -> {
+                ready.countDown();
+                if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Start timeout");
+                return refresh(csrf1, raw).andReturn().getResponse().getStatus();
+            };
+            java.util.concurrent.Callable<Integer> two = () -> {
+                ready.countDown();
+                if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Start timeout");
+                return refresh(csrf2, raw).andReturn().getResponse().getStatus();
+            };
+            var a = pool.submit(one);
+            var b = pool.submit(two);
+            try {
+                assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            } finally {
+                start.countDown();
+            }
+            assertThat(java.util.List.of(a.get(15, TimeUnit.SECONDS), b.get(15, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(200, 401);
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refresh_tokens WHERE session_id=?", Long.class, sid)).isEqualTo(2L);
+        assertThat(jdbc.queryForObject("SELECT revoke_reason FROM refresh_sessions WHERE id=?", String.class, sid)).isEqualTo("TOKEN_REUSE");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refresh_tokens WHERE session_id=? AND consumed_at IS NULL AND revoked_at IS NULL", Long.class, sid)).isZero();
+    }
+
+    @Test
+    void refreshRejectsMissingUnknownMalformedDuplicateAndBody() throws Exception {
+        String email = register();
+        var first = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        String raw = refreshValue(first);
+        Csrf csrf = csrf(8080);
+        mvc.perform(refreshRequest(csrf)).andExpect(status().isUnauthorized()).andExpect(jsonPath("$.error.reason").value("TOKEN_INVALID"));
+        refresh(csrf, "invalid").andExpect(status().isUnauthorized()).andExpect(jsonPath("$.error.reason").value("TOKEN_INVALID"));
+        refresh(csrf, refreshCodec.issue()).andExpect(status().isUnauthorized()).andExpect(jsonPath("$.error.reason").value("TOKEN_INVALID"));
+        mvc.perform(refreshRequest(csrf).cookie(refreshCookie(raw), refreshCookie(refreshCodec.issue())))
+                .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.error.reason").value("TOKEN_INVALID"));
+        mvc.perform(refreshRequest(csrf).cookie(refreshCookie(raw)).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isBadRequest());
+        refresh(csrf, raw).andExpect(status().isOk()); // invalid requests did not consume the real token
+    }
+
+    @Test
+    void refreshRejectsExpiredAndInactiveWithoutIssuingTokens() throws Exception {
+        String email = register();
+        var first = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        var second = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        UUID firstSid = UUID.fromString(jwtDecoder.decode(access(first)).getClaimAsString("sid"));
+        UUID secondSid = UUID.fromString(jwtDecoder.decode(access(second)).getClaimAsString("sid"));
+        jdbc.update("UPDATE refresh_sessions SET created_at=now()-interval '8 days', expires_at=now()-interval '1 day' WHERE id=?", firstSid);
+        jdbc.update("UPDATE refresh_tokens SET issued_at=now()-interval '8 days', expires_at=now()-interval '1 day' WHERE session_id=?", firstSid);
+        refresh(csrf(8080), refreshValue(first)).andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error.reason").value("REFRESH_EXPIRED"));
+        jdbc.update("UPDATE users SET is_active=false, deactivated_at=now() WHERE email=?", email);
+        refresh(csrf(8080), refreshValue(second)).andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error.reason").value("ACCOUNT_INACTIVE"));
+        assertThat(jdbc.queryForObject("SELECT revoke_reason FROM refresh_sessions WHERE id=?", String.class, secondSid)).isEqualTo("ACCOUNT_INACTIVE");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refresh_tokens WHERE session_id IN (?,?)", Long.class, firstSid, secondSid)).isEqualTo(2L);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refresh_tokens WHERE session_id=? AND revoked_at IS NOT NULL", Long.class, secondSid)).isEqualTo(1L);
+    }
+
+    @Test
+    void refreshRequiresCsrfAndExactOriginWithoutConsumingToken() throws Exception {
+        var first = login(csrf(8080), register(), PASSWORD).andExpect(status().isOk()).andReturn();
+        String raw = refreshValue(first);
+        Csrf csrf = csrf(8080);
+        mvc.perform(target(post("/api/auth/refresh"), 8080).session(csrf.session()).cookie(refreshCookie(raw))
+                .header("Origin", ORIGIN)).andExpect(status().isForbidden()).andExpect(header().doesNotExist("Set-Cookie"));
+        mvc.perform(target(post("/api/auth/refresh"), 8080).session(csrf.session()).cookie(refreshCookie(raw))
+                .header("Origin", "http://127.0.0.1:5173").header("X-CSRF-Token", csrf.token()))
+                .andExpect(status().isForbidden());
+        refresh(csrf, raw).andExpect(status().isOk());
+    }
+
+    @Test
+    void unexpectedSigningFailureRollsBackEntireRotation() throws Exception {
+        var first = login(csrf(8080), register(), PASSWORD).andExpect(status().isOk()).andReturn();
+        String raw = refreshValue(first);
+        UUID sid = UUID.fromString(jwtDecoder.decode(access(first)).getClaimAsString("sid"));
+        org.mockito.Mockito.doThrow(new IllegalStateException("fixture signing failure"))
+                .when(accessIssuer).issue(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+        try {
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> refreshService.refresh(raw));
+        } finally {
+            org.mockito.Mockito.doCallRealMethod().when(accessIssuer)
+                    .issue(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refresh_tokens WHERE session_id=?", Long.class, sid)).isEqualTo(1L);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refresh_tokens WHERE session_id=? AND consumed_at IS NULL AND revoked_at IS NULL", Long.class, sid)).isEqualTo(1L);
+        assertThat(jdbc.queryForObject("SELECT last_used_at IS NULL AND revoked_at IS NULL FROM refresh_sessions WHERE id=?", Boolean.class, sid)).isTrue();
+        refresh(csrf(8080), raw).andExpect(status().isOk());
+    }
+
+    private String refreshValue(MvcResult result) {
+        String header = result.getResponse().getHeader("Set-Cookie");
+        org.junit.jupiter.api.Assertions.assertTrue(header != null && header.startsWith("FOODORDER_REFRESH_LOCAL="),
+                "Refresh cookie present");
+        return header.substring("FOODORDER_REFRESH_LOCAL=".length(), header.indexOf(';'));
+    }
+
+    private jakarta.servlet.http.Cookie refreshCookie(String value) {
+        return new jakarta.servlet.http.Cookie("FOODORDER_REFRESH_LOCAL", value);
+    }
+
+    private MockHttpServletRequestBuilder refreshRequest(Csrf csrf) {
+        return target(post("/api/auth/refresh"), 8080).session(csrf.session())
+                .header("Origin", ORIGIN).header("X-CSRF-Token", csrf.token());
+    }
+
+    private ResultActions refresh(Csrf csrf, String raw) throws Exception {
+        return mvc.perform(refreshRequest(csrf).cookie(refreshCookie(raw)));
     }
 
     private String signed(org.springframework.security.oauth2.jwt.Jwt original, String issuer, String audience,
