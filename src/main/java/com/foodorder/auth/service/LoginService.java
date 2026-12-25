@@ -5,6 +5,7 @@ import com.foodorder.auth.domain.RefreshToken;
 import com.foodorder.auth.repository.RefreshSessionRepository;
 import com.foodorder.auth.repository.RefreshTokenRepository;
 import com.foodorder.common.api.ApiException;
+import com.foodorder.common.api.JsonInput;
 import com.foodorder.user.domain.User;
 import com.foodorder.user.repository.UserRepository;
 import jakarta.validation.Validator;
@@ -53,21 +54,14 @@ public class LoginService {
 
     @Transactional
     public AuthGrant login(JsonNode body) {
-        if (body == null || !body.isObject()) {
-            throw ApiException.invalidField("body", "JSON 객체가 필요합니다.");
-        }
-        for (String field : body.propertyNames()) {
-            if (!Set.of("email", "password").contains(field)) {
-                throw ApiException.invalidField("body", "허용하지 않는 필드가 포함되어 있습니다.");
-            }
-        }
-        var input = new Input(SignupInput.requiredString(body, "email").strip().toLowerCase(Locale.ROOT),
-                SignupInput.requiredString(body, "password"));
-        if (SignupInput.length(input.email()) > 254 || input.email().indexOf(0) >= 0
+        JsonInput.requireObject(body, Set.of("email", "password"));
+        var input = new Input(JsonInput.requiredString(body, "email").strip().toLowerCase(Locale.ROOT),
+                JsonInput.requiredString(body, "password"));
+        if (JsonInput.length(input.email()) > 254 || input.email().indexOf(0) >= 0
                 || !validator.validate(input).isEmpty()) {
             throw ApiException.invalidField("email", "이메일 형식을 확인해 주세요.");
         }
-        if (SignupInput.length(input.password()) < 8 || SignupInput.length(input.password()) > 64) {
+        if (JsonInput.length(input.password()) < 8 || JsonInput.length(input.password()) > 64) {
             throw ApiException.invalidField("password", "비밀번호는 8~64자여야 합니다.");
         }
         User user = users.findByEmail(input.email()).orElse(null);

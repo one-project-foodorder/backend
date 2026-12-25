@@ -616,6 +616,135 @@ class SignupIntegrationTest {
                 .header("Origin", ORIGIN).header("X-CSRF-Token", csrf.token());
     }
 
+    @Test
+    void customerUpdatesOnlyOwnNicknameAndVersion() throws Exception {
+        String email = register();
+        String otherEmail = register();
+        var first = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        String jwt = access(first);
+        var original = users.findByEmail(email).orElseThrow();
+        var other = users.findByEmail(otherEmail).orElseThrow();
+        mvc.perform(profileRequest(jwt, mapper.writeValueAsString(Map.of("nickname", "새닉네임"))))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.id").value(original.getId().toString()))
+                .andExpect(jsonPath("$.data.nickname").value("새닉네임"))
+                .andExpect(jsonPath("$.data.email").value(email))
+                .andExpect(jsonPath("$.data.role").value("CUSTOMER"))
+                .andExpect(jsonPath("$.data.isActive").value(true))
+                .andExpect(jsonPath("$.data.passwordHash").doesNotExist())
+                .andExpect(jsonPath("$.data.accessToken").doesNotExist());
+        var updated = users.findByEmail(email).orElseThrow();
+        assertThat(updated.getVersion()).isEqualTo(original.getVersion()+1);
+        assertThat(updated.getUpdatedAt()).isAfter(original.getUpdatedAt());
+        org.junit.jupiter.api.Assertions.assertTrue(updated.getPasswordHash().equals(original.getPasswordHash()), "Password hash unchanged");
+        assertThat(users.findByEmail(otherEmail).orElseThrow().getNickname()).isEqualTo(other.getNickname());
+        assertThat(users.findByEmail(otherEmail).orElseThrow().getVersion()).isEqualTo(other.getVersion());
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + jwt))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.nickname").value("새닉네임"));
+        mvc.perform(profileRequest(jwt, mapper.writeValueAsString(Map.of("nickname", "새닉네임"))))
+                .andExpect(status().isOk());
+        assertThat(users.findByEmail(email).orElseThrow().getVersion()).isEqualTo(updated.getVersion());
+    }
+
+    @Test
+    void nicknameUsesUnicodeCodePointBoundariesAndRejectsInvalidValues() throws Exception {
+        String email = register();
+        String jwt = access(login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn());
+        for (String value : new String[]{"😀😀", "가".repeat(30)}) {
+            mvc.perform(profileRequest(jwt, mapper.writeValueAsString(Map.of("nickname", value))))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.nickname").value(value));
+        }
+        var before = users.findByEmail(email).orElseThrow();
+        for (String value : new String[]{"", "가", "가".repeat(31), "  ", "가" + (char) 0}) {
+            mvc.perform(profileRequest(jwt, mapper.writeValueAsString(Map.of("nickname", value))))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.reason").value("INVALID_FIELD"));
+        }
+        for (String body : new String[]{"{}", "{\"nickname\":null}", "{\"nickname\":42}", "[]", "{not-json",
+                "{\"nickname\":\"가나\",\"nickname\":\"다라\"}"}) {
+            mvc.perform(profileRequest(jwt, body)).andExpect(status().isBadRequest());
+        }
+        var after = users.findByEmail(email).orElseThrow();
+        assertThat(after.getVersion()).isEqualTo(before.getVersion());
+        assertThat(after.getNickname()).isEqualTo(before.getNickname());
+    }
+
+    @Test
+    void profileRejectsAllNonNicknameFieldsWithoutUpdatingEitherUser() throws Exception {
+        String email = register(), otherEmail = register();
+        var own = users.findByEmail(email).orElseThrow();
+        var other = users.findByEmail(otherEmail).orElseThrow();
+        String jwt = access(login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn());
+        for (String field : new String[]{"id", "userId", "role", "email", "password", "passwordHash", "isActive", "status", "version"}) {
+            String body = mapper.writeValueAsString(Map.of("nickname", "변경시도", field, other.getId().toString()));
+            mvc.perform(profileRequest(jwt, body)).andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error.reason").value("INVALID_FIELD"));
+        }
+        assertThat(users.findByEmail(email).orElseThrow().getVersion()).isEqualTo(own.getVersion());
+        assertThat(users.findByEmail(otherEmail).orElseThrow().getVersion()).isEqualTo(other.getVersion());
+    }
+
+    @Test
+    void ownerAndAdminCannotModifyProfileButCanReadIt() throws Exception {
+        for (String role : new String[]{"OWNER", "ADMIN"}) {
+            String email = register();
+            jdbc.update("UPDATE users SET role=? WHERE email=?", role, email);
+            var before = users.findByEmail(email).orElseThrow();
+            String jwt = access(login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn());
+            mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + jwt))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.role").value(role));
+            mvc.perform(profileRequest(jwt, mapper.writeValueAsString(Map.of("nickname", "변경시도"))))
+                    .andExpect(status().isForbidden()).andExpect(jsonPath("$.error.reason").value("ROLE_NOT_ALLOWED"));
+            assertThat(users.findByEmail(email).orElseThrow().getVersion()).isEqualTo(before.getVersion());
+        }
+        // An existing JWT does not freeze the old role.
+        String email = register();
+        String jwt = access(login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn());
+        jdbc.update("UPDATE users SET role='OWNER', version=version+1 WHERE email=?", email);
+        mvc.perform(profileRequest(jwt, mapper.writeValueAsString(Map.of("nickname", "변경시도"))))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void profileRequiresValidBearerEvenWithRefreshCookieAndCsrfSession() throws Exception {
+        String email = register();
+        var first = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        String jwt = access(first);
+        String body = mapper.writeValueAsString(Map.of("nickname", "변경시도"));
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch("/api/users/me")
+                .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isUnauthorized());
+        var csrf = csrf(8080);
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch("/api/users/me")
+                .session(csrf.session()).cookie(refreshCookie(refreshValue(first)))
+                .header("X-CSRF-Token", csrf.token()).header("Origin", ORIGIN)
+                .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isUnauthorized());
+        var now = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        String expired = signed(jwtDecoder.decode(jwt), "foodorder", "foodorder-api",
+                now.minusSeconds(901), now.minusSeconds(1));
+        mvc.perform(profileRequest(expired, body)).andExpect(status().isUnauthorized());
+        mvc.perform(logoutRequest(csrf(8080)).cookie(refreshCookie(refreshValue(first)))).andExpect(status().isNoContent());
+        mvc.perform(profileRequest(jwt, body)).andExpect(status().isUnauthorized());
+        assertThat(users.findByEmail(email).orElseThrow().getNickname()).isEqualTo("테스트");
+    }
+
+    @Test
+    void inactiveCustomerCannotModifyProfileAndCrossOriginPreflightIsNotEnabled() throws Exception {
+        String email = register();
+        String jwt = access(login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn());
+        jdbc.update("UPDATE users SET is_active=false, deactivated_at=now(), version=version+1 WHERE email=?", email);
+        mvc.perform(profileRequest(jwt, mapper.writeValueAsString(Map.of("nickname", "변경시도"))))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.error.reason").value("ACCOUNT_INACTIVE"));
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options("/api/users/me")
+                .header("Origin", "https://example.invalid").header("Access-Control-Request-Method", "PATCH")
+                .header("Access-Control-Request-Headers", "authorization,content-type"))
+                .andExpect(header().doesNotExist("Access-Control-Allow-Origin"));
+        assertThat(users.findByEmail(email).orElseThrow().getNickname()).isEqualTo("테스트");
+    }
+
+    private MockHttpServletRequestBuilder profileRequest(String jwt, String body) {
+        return org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch("/api/users/me")
+                .header("Authorization", "Bearer " + jwt).contentType(MediaType.APPLICATION_JSON).content(body);
+    }
+
     private String refreshValue(MvcResult result) {
         String header = result.getResponse().getHeader("Set-Cookie");
         org.junit.jupiter.api.Assertions.assertTrue(header != null && header.startsWith("FOODORDER_REFRESH_LOCAL="),

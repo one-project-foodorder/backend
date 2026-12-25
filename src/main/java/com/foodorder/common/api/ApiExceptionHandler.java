@@ -4,6 +4,7 @@ import java.util.List;
 import java.util.Map;
 import org.springframework.http.ResponseEntity;
 import org.springframework.dao.DataAccessException;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
@@ -12,6 +13,12 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 
 @RestControllerAdvice
 class ApiExceptionHandler {
+    @ExceptionHandler(OptimisticLockingFailureException.class)
+    ResponseEntity<Map<String, Object>> versionConflict() {
+        return ResponseEntity.status(409).body(ApiResponses.failure("CONFLICT", "VERSION_CONFLICT",
+                "다른 요청으로 정보가 변경되었습니다. 다시 조회해 주세요.", List.of()));
+    }
+
     @ExceptionHandler(DataAccessException.class)
     ResponseEntity<Map<String, Object>> databaseFailure() {
         Map<String, Object> body = ApiResponses.failure(

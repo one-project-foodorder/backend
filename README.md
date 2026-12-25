@@ -38,7 +38,7 @@ Gradle Wrapper 생성 이후 동일한 하위 셸에서 `./gradlew --version`, `
 ## 초기 실행 및 보안 경계
 
 - Gradle Wrapper 9.8.2를 공식 체크섬과 함께 생성 후 `./gradlew build` (Windows: `gradlew.bat build`). Testcontainers는 격리 DB를 사용하며 Docker 미연결 시 테스트는 실패로 기록한다.
-- Actuator `/actuator/health`, A01/A02 가입·CSRF 및 A03 로그인, A04 갱신(자동 검증 PASS), A05 로그아웃(자동 검증 PASS), 인증된 A06 본인 조회를 허용한다. 나머지 미구현 경로 및 Swagger는 차단한다. A03/A04/A05/A06 포함 전체 77개 자동 테스트 통과(2026-12-26).
+- Actuator `/actuator/health`, A01/A02 가입·CSRF 및 A03 로그인, A04 갱신(자동 검증 PASS), A05 로그아웃(자동 검증 PASS), 인증된 A06 본인 조회, CUSTOMER A07 닉네임 수정(자동 검증 PASS)을 허용한다. 나머지 미구현 경로 및 Swagger는 차단한다. A01~A07 포함 전체 84개 자동 테스트 통과(2026-12-26).
 - `FOODORDER_DB_URL`, `FOODORDER_DB_USER`, `FOODORDER_DB_PASSWORD` 환경변수를 지정해야 직접 실행할 수 있다. 개발 DB URL은 `jdbc:postgresql://127.0.0.1:5433/foodorder`. 통합 Compose는 자체 DB에 연결한다.
 - 빌드 결과 `build/libs/foodorder-backend.jar`를 로컬 통합 Compose에서 읽기 전용 사용한다.
 
