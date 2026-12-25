@@ -41,6 +41,7 @@ class SignupIntegrationTest {
 
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry registry) {
+        TestJwtKey.register(registry);
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
@@ -51,6 +52,9 @@ class SignupIntegrationTest {
     @Autowired UserRepository users;
     @Autowired JdbcTemplate jdbc;
     @Autowired PasswordEncoder encoder;
+    @Autowired org.springframework.security.oauth2.jwt.JwtDecoder jwtDecoder;
+    @Autowired org.springframework.security.oauth2.jwt.JwtEncoder jwtEncoder;
+    @Autowired com.foodorder.auth.service.RefreshTokenCodec refreshCodec;
 
     private static final String ORIGIN = "http://127.0.0.1:8080";
     private static final String PASSWORD = "fixture-only-비밀번호";
@@ -72,7 +76,7 @@ class SignupIntegrationTest {
                 .andExpect(jsonPath("$.data.accessToken").doesNotExist())
                 .andExpect(jsonPath("$.requestId").isString());
         var user = users.findByEmail(email).orElseThrow();
-        assertThat(user.getPasswordHash()).startsWith("$argon2id$v=19$m=19456,t=2,p=1$").doesNotContain(PASSWORD);
+        assertThat(user.getPasswordHash()).startsWith("$argon2id$v=19$m=65536,t=3,p=1$").doesNotContain(PASSWORD);
         assertThat(user.getPasswordHash().length()).isLessThanOrEqualTo(255);
         assertThat(encoder.matches(PASSWORD, user.getPasswordHash())).isTrue();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refresh_sessions WHERE user_id=?", Long.class, user.getId())).isZero();
@@ -211,10 +215,134 @@ class SignupIntegrationTest {
         String repeated = "{\"email\":\"" + email + "\",\"email\":\"" + email + "\",\"password\":\"" + PASSWORD + "\",\"nickname\":\"테스트\"}";
         signup(c, ORIGIN, 8080, repeated).andExpect(status().isBadRequest());
         assertThat(count(email)).isZero();
-        mvc.perform(target(post("/api/auth/login"), 8080).session(c.session())
+        mvc.perform(target(post("/api/auth/refresh"), 8080).session(c.session())
                         .header("Origin", ORIGIN).header("X-CSRF-Token", c.token())
                         .contentType(MediaType.APPLICATION_JSON).content(body(email, PASSWORD, "테스트")))
                 .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void loginIssuesSignedAccessAndStoresOnlyRefreshDigest() throws Exception {
+        String email = register();
+        var result = login(csrf(8080), email, PASSWORD)
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.accessTokenExpiresInSeconds").value(900))
+                .andExpect(jsonPath("$.data.user.email").value(email))
+                .andExpect(jsonPath("$.data.refreshToken").doesNotExist())
+                .andReturn();
+        String access = access(result);
+        var jwt = jwtDecoder.decode(access);
+        assertThat(java.time.Duration.between(jwt.getIssuedAt(), jwt.getExpiresAt()).getSeconds()).isEqualTo(900);
+        assertThat(jwt.getSubject()).isEqualTo(users.findByEmail(email).orElseThrow().getId().toString());
+        var sid = UUID.fromString(jwt.getClaimAsString("sid"));
+        String cookie = result.getResponse().getHeader("Set-Cookie");
+        org.junit.jupiter.api.Assertions.assertTrue(cookie != null && cookie.startsWith("FOODORDER_REFRESH_LOCAL=")
+                && cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict") && cookie.contains("Path=/api/auth")
+                && !cookie.contains("Domain=") && !cookie.contains("; Secure"), "Refresh cookie attributes");
+        String raw = cookie.substring("FOODORDER_REFRESH_LOCAL=".length(), cookie.indexOf(';'));
+        byte[] stored = jdbc.queryForObject("SELECT token_hash FROM refresh_tokens WHERE session_id=?", byte[].class, sid);
+        org.junit.jupiter.api.Assertions.assertTrue(java.security.MessageDigest.isEqual(stored, refreshCodec.digest(raw)),
+                "Only SHA-256 digest persisted");
+        assertThat(jdbc.queryForObject("SELECT EXTRACT(EPOCH FROM expires_at-created_at)::bigint FROM refresh_sessions WHERE id=?", Long.class, sid))
+                .isEqualTo(604800L);
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + access))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.email").value(email))
+                .andExpect(jsonPath("$.data.passwordHash").doesNotExist());
+        mvc.perform(get("/api/users/me")).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void loginRejectsUnknownWrongInactiveAndInjectedFields() throws Exception {
+        String email = register();
+        login(csrf(8080), email, "wrong-password").andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error.reason").value("LOGIN_FAILED")).andExpect(header().doesNotExist("Set-Cookie"));
+        login(csrf(8080), email(), PASSWORD).andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error.reason").value("LOGIN_FAILED"));
+        jdbc.update("UPDATE users SET is_active=false, deactivated_at=now() WHERE email=?", email);
+        login(csrf(8080), email, PASSWORD).andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error.reason").value("LOGIN_FAILED"));
+        var c = csrf(8080);
+        mvc.perform(target(post("/api/auth/login"), 8080).session(c.session())
+                .header("Origin", ORIGIN).header("X-CSRF-Token", c.token())
+                .contentType(MediaType.APPLICATION_JSON).content(body(email, PASSWORD, "테스트")))
+                .andExpect(status().isBadRequest());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refresh_sessions WHERE user_id=(SELECT id FROM users WHERE email=?)", Long.class, email)).isZero();
+    }
+
+    @Test
+    void loginRequiresCsrfAndExactOrigin() throws Exception {
+        String email = register();
+        var c = csrf(8080);
+        String body = mapper.writeValueAsString(Map.of("email", email, "password", PASSWORD));
+        mvc.perform(target(post("/api/auth/login"), 8080).session(c.session()).header("Origin", ORIGIN)
+                .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isForbidden());
+        mvc.perform(target(post("/api/auth/login"), 8080).session(c.session()).header("Origin", "http://127.0.0.1:5173")
+                .header("X-CSRF-Token", c.token()).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void accessRejectsTamperedExpiredWrongAudienceAndRevokedSession() throws Exception {
+        String email = register();
+        String access = access(login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn());
+        var jwt = jwtDecoder.decode(access);
+        String[] parts = access.split("\\.");
+        String signature = parts[2];
+        String tampered = parts[0] + "." + parts[1] + "." + (signature.charAt(0) == 'A' ? "B" : "A") + signature.substring(1);
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + tampered)).andExpect(status().isUnauthorized());
+        var now = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        String expired = signed(jwt, "foodorder", "foodorder-api", now.minusSeconds(901), now.minusSeconds(1));
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + expired))
+                .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.error.reason").value("TOKEN_EXPIRED"));
+        String wrongAudience = signed(jwt, "foodorder", "other-api", now, now.plusSeconds(900));
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + wrongAudience)).andExpect(status().isUnauthorized());
+        String wrongIssuer = signed(jwt, "other-issuer", "foodorder-api", now, now.plusSeconds(900));
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + wrongIssuer)).andExpect(status().isUnauthorized());
+        jdbc.update("UPDATE refresh_sessions SET revoked_at=now(), revoke_reason='LOGOUT' WHERE id=?", UUID.fromString(jwt.getClaimAsString("sid")));
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + access))
+                .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.error.reason").value("SESSION_REVOKED"));
+    }
+
+    @Test
+    void allRolesUseCurrentDatabaseRoleAndInactiveAccountIsDenied() throws Exception {
+        for (String role : new String[]{"CUSTOMER", "OWNER", "ADMIN"}) {
+            String email = register();
+            jdbc.update("UPDATE users SET role=? WHERE email=?", role, email);
+            String access = access(login(csrf(8080), email, PASSWORD).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.user.role").value(role)).andReturn());
+            mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + access))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.role").value(role));
+            jdbc.update("UPDATE users SET is_active=false, deactivated_at=now() WHERE email=?", email);
+            mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + access))
+                    .andExpect(status().isForbidden()).andExpect(jsonPath("$.error.reason").value("ACCOUNT_INACTIVE"));
+        }
+    }
+
+    private String signed(org.springframework.security.oauth2.jwt.Jwt original, String issuer, String audience,
+                          java.time.Instant issued, java.time.Instant expires) {
+        var claims = org.springframework.security.oauth2.jwt.JwtClaimsSet.builder().issuer(issuer)
+                .subject(original.getSubject()).audience(java.util.List.of(audience)).issuedAt(issued).expiresAt(expires)
+                .id(UUID.randomUUID().toString()).claim("sid", original.getClaimAsString("sid")).build();
+        var header = org.springframework.security.oauth2.jwt.JwsHeader.with(
+                org.springframework.security.oauth2.jose.jws.MacAlgorithm.HS256).type("JWT").build();
+        return jwtEncoder.encode(org.springframework.security.oauth2.jwt.JwtEncoderParameters.from(header, claims)).getTokenValue();
+    }
+
+    private String register() throws Exception {
+        String email = email();
+        signup(csrf(8080), ORIGIN, 8080, body(email, PASSWORD, "테스트")).andExpect(status().isCreated());
+        return email;
+    }
+
+    private ResultActions login(Csrf csrf, String email, String password) throws Exception {
+        return mvc.perform(target(post("/api/auth/login"), 8080).session(csrf.session())
+                .header("Origin", ORIGIN).header("X-CSRF-Token", csrf.token()).contentType(MediaType.APPLICATION_JSON)
+                .content(mapper.writeValueAsString(Map.of("email", email, "password", password))));
+    }
+
+    private String access(MvcResult result) throws Exception {
+        return mapper.readTree(result.getResponse().getContentAsString()).path("data").path("accessToken").stringValue();
     }
 
     private Csrf csrf(int port) throws Exception {

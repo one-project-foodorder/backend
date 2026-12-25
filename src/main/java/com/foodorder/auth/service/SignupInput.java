@@ -37,7 +37,7 @@ public record SignupInput(@NotBlank @Email String email, String password, @NotBl
         return new SignupInput(email, password, nickname);
     }
 
-    private static String requiredString(JsonNode body, String name) {
+    static String requiredString(JsonNode body, String name) {
         JsonNode node = body.get(name);
         if (node == null || !node.isTextual()) {
             throw ApiException.invalidField(name, "문자열 입력값이 필요합니다.");
@@ -49,7 +49,7 @@ public record SignupInput(@NotBlank @Email String email, String password, @NotBl
         return value;
     }
 
-    private static int length(String value) {
+    static int length(String value) {
         return value.codePointCount(0, value.length());
     }
 

@@ -9,7 +9,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 class PasswordConfig {
     @Bean
     PasswordEncoder passwordEncoder() {
-        // OWASP Argon2id minimum baseline: 19 MiB, 2 iterations, parallelism 1.
-        return new Argon2PasswordEncoder(16, 32, 1, 19456, 2);
+        // Project-approved strengthened Argon2id: 64 MiB, 3 iterations, parallelism 1.
+        return new Argon2PasswordEncoder(16, 32, 1, 65536, 3);
     }
 }

@@ -27,7 +27,7 @@ server:
       timeout: 30m
       tracking-modes: cookie
       cookie:
-        name: FOODORDER_CSRF_SESSION
+        name: ${FOODORDER_CSRF_COOKIE_NAME:FOODORDER_CSRF_LOCAL}
         path: /api/auth
         http-only: true
         same-site: strict
@@ -49,4 +49,7 @@ springdoc:
 foodorder:
   security:
     # Local HTTP only; deployment will require explicit HTTPS origin/cookie settings.
+    jwt-key-base64: "${FOODORDER_JWT_KEY_BASE64:}"
+    refresh-cookie-name: "${FOODORDER_REFRESH_COOKIE_NAME:FOODORDER_REFRESH_LOCAL}"
+    refresh-cookie-secure: ${FOODORDER_REFRESH_COOKIE_SECURE:false}
     allowed-origins: "${FOODORDER_ALLOWED_ORIGINS:http://127.0.0.1:5173,http://127.0.0.1:8080,http://127.0.0.1:8081}"

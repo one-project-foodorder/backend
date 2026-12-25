@@ -22,7 +22,7 @@ import tools.jackson.databind.ObjectMapper;
 class BootstrapSecurityConfig {
     @Bean
     SecurityFilterChain bootstrapSecurityFilterChain(HttpSecurity http, ObjectMapper mapper,
-            @Value("${foodorder.security.allowed-origins}") String configuredOrigins) throws Exception {
+            @Value("${foodorder.security.allowed-origins}") String configuredOrigins, SessionAuthentication sessionAuthentication) throws Exception {
         Set<String> origins = Arrays.stream(configuredOrigins.split(","))
                 .map(String::strip).filter(value -> !value.isEmpty()).collect(Collectors.toUnmodifiableSet());
         if (origins.isEmpty()) {
@@ -32,7 +32,7 @@ class BootstrapSecurityConfig {
         HttpSessionCsrfTokenRepository csrfRepository = new HttpSessionCsrfTokenRepository();
         csrfRepository.setHeaderName("X-CSRF-Token");
 
-        // Only health and the two implemented auth endpoints are exposed.
+        // Only implemented endpoints are exposed.
         // HttpSession is for CSRF state only; it must never carry authentication.
         return http
                 .securityContext(context -> context.securityContextRepository(new NullSecurityContextRepository()))
@@ -42,11 +42,21 @@ class BootstrapSecurityConfig {
                 .addFilterBefore(new AuthOriginFilter(origins, errors), CsrfFilter.class)
                 .exceptionHandling(exceptions -> exceptions
                         .accessDeniedHandler((request, response, exception) -> errors.denied(response, exception))
-                        .authenticationEntryPoint((request, response, exception) -> errors.denied(response, false)))
+                        .authenticationEntryPoint((request, response, exception) -> {
+                            if (request.getRequestURI().equals(request.getContextPath() + "/api/users/me")) {
+                                errors.unauthenticated(response, exception);
+                            } else {
+                                errors.denied(response, false);
+                            }
+                        }))
+                .oauth2ResourceServer(resource -> resource
+                        .jwt(jwt -> jwt.jwtAuthenticationConverter(sessionAuthentication))
+                        .authenticationEntryPoint((request, response, exception) -> errors.unauthenticated(response, exception)))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/actuator/health").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/auth/csrf").permitAll()
-                        .requestMatchers(HttpMethod.POST, "/api/auth/signup").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/api/auth/signup", "/api/auth/login").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/users/me").authenticated()
                         .anyRequest().denyAll())
                 .formLogin(AbstractHttpConfigurer::disable)
                 .httpBasic(AbstractHttpConfigurer::disable)

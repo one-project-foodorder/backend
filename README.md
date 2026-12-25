@@ -38,8 +38,16 @@ Gradle Wrapper 생성 이후 동일한 하위 셸에서 `./gradlew --version`, `
 ## 초기 실행 및 보안 경계
 
 - Gradle Wrapper 9.8.2를 공식 체크섬과 함께 생성 후 `./gradlew build` (Windows: `gradlew.bat build`). Testcontainers는 격리 DB를 사용하며 Docker 미연결 시 테스트는 실패로 기록한다.
-- 기본 진입점은 Actuator `/actuator/health`만 허용한다. 아직 서비스 인증/API를 구현하지 않았고 Swagger도 비활성 상태이다. 실제 도메인 테이블은 첫 Flyway 마이그레이션 작업에서 구현한다.
+- Actuator `/actuator/health`, A01/A02 가입·CSRF 및 A03 로그인, 인증된 A06 본인 조회를 허용한다. 나머지 미구현 경로 및 Swagger는 차단한다. A03/A06 포함 전체 64개 자동 테스트 통과(2026-12-26).
 - `FOODORDER_DB_URL`, `FOODORDER_DB_USER`, `FOODORDER_DB_PASSWORD` 환경변수를 지정해야 직접 실행할 수 있다. 개발 DB URL은 `jdbc:postgresql://127.0.0.1:5433/foodorder`. 통합 Compose는 자체 DB에 연결한다.
 - 빌드 결과 `build/libs/foodorder-backend.jar`를 로컬 통합 Compose에서 읽기 전용 사용한다.
 
 2026-12-24 검증: `BootstrapTest` 1개 및 `BootstrapIntegrationTest` 2개(격리 PostgreSQL 연결/health, 미구현 API 접근 차단) 모두 통과; 실패/오류/건너뜀 0개. Wrapper JAR의 SHA-256은 공식 값과 일치했다. 실제 도메인 기능 테스트와 Windows 실행은 미수행.
+
+
+## 로컬 JWT 인증 설정 (A03/A06)
+
+- HS256 서명 키는 `FOODORDER_JWT_KEY_BASE64`에 32바이트 이상 난수의 표준 Base64를 지정한다. 누락/잘못된 키는 기동 실패로 처리한다.
+- 승인된 Mac 로컬 전용 파일 `.env.auth-local`은 Git 제외 및 0600 권한으로 관리한다. 기존 키를 덮어쓰거나 커밋하지 않는다. 직접 실행할 하위 셸에서 DB 설정과 함께 `set -a; source .env.auth-local; set +a`로 로드한다. 자동 테스트는 별도 난수 키를 쓰므로 로컬 키 로드가 필요 없다.
+- 통합 Compose에는 별도의 키와 `FOODORDER_CSRF_COOKIE_NAME`, `FOODORDER_REFRESH_COOKIE_NAME`을 지정해야 한다. 현재 통합 실행 설정은 아직 수정하지 않았으므로 새 JAR로 재시작하기 전 별도 키 설정/검증 필요. HTTPS에서는 두 Secure 설정을 true로 지정한다.
+- 로그인 성공 시 기존 CSRF 세션 무효화, 이후 인증 POST 전 A01 재호출. A04 갱신/A05 로그아웃, 프론트 메모리·탭 조정 및 로그인 제한/운영 동시 부하 검증은 후속 작업.

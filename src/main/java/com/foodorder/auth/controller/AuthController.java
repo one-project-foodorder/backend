@@ -1,6 +1,10 @@
 package com.foodorder.auth.controller;
 
 import com.foodorder.auth.service.SignupService;
+import com.foodorder.auth.service.LoginService;
+import com.foodorder.auth.service.AccessTokens;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.HttpHeaders;
 import com.foodorder.common.api.ApiResponses;
 import com.foodorder.user.domain.User;
 import com.foodorder.user.domain.UserRole;
@@ -21,13 +25,18 @@ import tools.jackson.databind.JsonNode;
 public class AuthController {
     private final SignupService signupService;
 
-    public AuthController(SignupService signupService) {
+    private final LoginService loginService;
+    private final RefreshCookie refreshCookie;
+
+    public AuthController(SignupService signupService, LoginService loginService, RefreshCookie refreshCookie) {
         this.signupService = signupService;
+        this.loginService = loginService;
+        this.refreshCookie = refreshCookie;
     }
 
     public record CsrfTokenResponse(String csrfToken) {}
     public record UserSelf(String id, String email, String nickname, UserRole role, boolean isActive) {
-        static UserSelf from(User user) {
+        public static UserSelf from(User user) {
             return new UserSelf(user.getId().toString(), user.getEmail(), user.getNickname(), user.getRole(), user.isActive());
         }
     }
@@ -43,5 +52,20 @@ public class AuthController {
         User user = signupService.signup(body);
         return ResponseEntity.status(HttpStatus.CREATED).cacheControl(CacheControl.noStore())
                 .body(ApiResponses.success(UserSelf.from(user)));
+    }
+
+    public record AuthResult(String accessToken, int accessTokenExpiresInSeconds, UserSelf user) {
+        @Override public String toString() { return "AuthResult[redacted]"; }
+    }
+
+    @PostMapping(path = "/login", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<ApiResponses.Success<AuthResult>> login(@RequestBody JsonNode body, HttpServletRequest request) {
+        var result = loginService.login(body);
+        var csrfSession = request.getSession(false);
+        if (csrfSession != null) csrfSession.invalidate();
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .header(HttpHeaders.SET_COOKIE, refreshCookie.issue(result.refreshToken(), result.expiresAt()).toString())
+                .body(ApiResponses.success(new AuthResult(result.accessToken(), AccessTokens.LIFETIME_SECONDS,
+                        UserSelf.from(result.user()))));
     }
 }
