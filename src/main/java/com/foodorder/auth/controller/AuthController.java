@@ -5,6 +5,11 @@ import com.foodorder.auth.service.LoginService;
 import com.foodorder.auth.service.AccessTokens;
 import com.foodorder.auth.service.AuthGrant;
 import com.foodorder.auth.service.RefreshService;
+import com.foodorder.auth.service.LogoutService;
+import java.util.UUID;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.oauth2.jwt.Jwt;
 import com.foodorder.common.api.ApiException;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
@@ -33,12 +38,14 @@ public class AuthController {
     private final LoginService loginService;
     private final RefreshCookie refreshCookie;
     private final RefreshService refreshService;
+    private final LogoutService logoutService;
 
-    public AuthController(SignupService signupService, LoginService loginService, RefreshCookie refreshCookie, RefreshService refreshService) {
+    public AuthController(SignupService signupService, LoginService loginService, RefreshCookie refreshCookie, RefreshService refreshService, LogoutService logoutService) {
         this.signupService = signupService;
         this.loginService = loginService;
         this.refreshCookie = refreshCookie;
         this.refreshService = refreshService;
+        this.logoutService = logoutService;
     }
 
     public record CsrfTokenResponse(String csrfToken) {}
@@ -82,10 +89,26 @@ public class AuthController {
         try {
             // The CSRF session is independent of authentication and stays valid across rotations.
             return grant(refreshService.refresh(refreshCookie.read(request)));
-        } catch (RefreshService.Rejected rejected) {
+        } catch (ApiException rejected) {
             response.addHeader(HttpHeaders.SET_COOKIE, refreshCookie.clear().toString());
             throw rejected;
         }
+    }
+
+    @PostMapping("/logout")
+    public ResponseEntity<Void> logout(HttpServletRequest request, @AuthenticationPrincipal Jwt jwt) throws IOException {
+        if (request.getInputStream().read() != -1) {
+            throw ApiException.invalidField("body", "로그아웃 요청에는 본문을 사용할 수 없습니다.");
+        }
+        var access = jwt == null ? null : new LogoutService.AccessIdentity(
+                UUID.fromString(jwt.getClaimAsString("sid")), Long.parseLong(jwt.getSubject()));
+        logoutService.logout(refreshCookie.readOptional(request), access);
+        // Only after the DB transaction succeeds, discard browser credentials/CSRF state.
+        var csrfSession = request.getSession(false);
+        if (csrfSession != null) csrfSession.invalidate();
+        SecurityContextHolder.clearContext();
+        return ResponseEntity.noContent().cacheControl(CacheControl.noStore())
+                .header(HttpHeaders.SET_COOKIE, refreshCookie.clear().toString()).build();
     }
 
     private ResponseEntity<ApiResponses.Success<AuthResult>> grant(AuthGrant result) {

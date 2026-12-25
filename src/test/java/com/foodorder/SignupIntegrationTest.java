@@ -211,7 +211,7 @@ class SignupIntegrationTest {
     }
 
     @Test
-    void malformedAndDuplicateJsonAreRejectedAndUnimplementedAuthRemainsDenied() throws Exception {
+    void malformedAndDuplicateJsonAndUnexpectedLogoutBodyAreRejected() throws Exception {
         Csrf c = csrf(8080);
         signup(c, ORIGIN, 8080, "{not-json").andExpect(status().isBadRequest());
         String email = email();
@@ -221,7 +221,7 @@ class SignupIntegrationTest {
         mvc.perform(target(post("/api/auth/logout"), 8080).session(c.session())
                         .header("Origin", ORIGIN).header("X-CSRF-Token", c.token())
                         .contentType(MediaType.APPLICATION_JSON).content(body(email, PASSWORD, "테스트")))
-                .andExpect(status().isForbidden());
+                .andExpect(status().isBadRequest());
     }
 
     @Test
@@ -483,6 +483,137 @@ class SignupIntegrationTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refresh_tokens WHERE session_id=? AND consumed_at IS NULL AND revoked_at IS NULL", Long.class, sid)).isEqualTo(1L);
         assertThat(jdbc.queryForObject("SELECT last_used_at IS NULL AND revoked_at IS NULL FROM refresh_sessions WHERE id=?", Boolean.class, sid)).isTrue();
         refresh(csrf(8080), raw).andExpect(status().isOk());
+    }
+
+    @Test
+    void cookieLogoutRevokesOnlySelectedSessionAndAllItsAccessTokens() throws Exception {
+        String email = register();
+        var initial = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        var other = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        var c = csrf(8080);
+        var rotated = refresh(c, refreshValue(initial)).andExpect(status().isOk()).andReturn();
+        UUID sid = UUID.fromString(jwtDecoder.decode(access(initial)).getClaimAsString("sid"));
+        mvc.perform(logoutRequest(c).cookie(refreshCookie(refreshValue(rotated))))
+                .andExpect(status().isNoContent()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(r -> org.junit.jupiter.api.Assertions.assertTrue(
+                        r.getResponse().getHeader("Set-Cookie").contains("Max-Age=0"), "Refresh cookie cleared"))
+                .andExpect(r -> assertThat(r.getResponse().getContentAsByteArray()).isEmpty());
+        assertThat(c.session().isInvalid()).isTrue();
+        assertThat(jdbc.queryForObject("SELECT revoke_reason FROM refresh_sessions WHERE id=?", String.class, sid)).isEqualTo("LOGOUT");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refresh_tokens WHERE session_id=? AND consumed_at IS NULL AND revoked_at IS NULL", Long.class, sid)).isZero();
+        for (String access : new String[]{access(initial), access(rotated)}) {
+            mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + access))
+                    .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.error.reason").value("SESSION_REVOKED"));
+        }
+        refresh(csrf(8080), refreshValue(rotated)).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + access(other))).andExpect(status().isOk());
+        refresh(csrf(8080), refreshValue(other)).andExpect(status().isOk());
+        mvc.perform(logoutRequest(csrf(8080)).cookie(refreshCookie(refreshValue(rotated))))
+                .andExpect(status().isNoContent());
+    }
+
+    @Test
+    void logoutAcceptsAccessAloneOrBothCredentialsForSameSession() throws Exception {
+        String email = register();
+        var first = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        var second = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        mvc.perform(logoutRequest(csrf(8080)).header("Authorization", "Bearer " + access(first)))
+                .andExpect(status().isNoContent());
+        mvc.perform(logoutRequest(csrf(8080)).header("Authorization", "Bearer " + access(second))
+                .cookie(refreshCookie(refreshValue(second)))).andExpect(status().isNoContent());
+        for (var result : java.util.List.of(first, second)) {
+            mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + access(result)))
+                    .andExpect(status().isUnauthorized());
+            refresh(csrf(8080), refreshValue(result)).andExpect(status().isUnauthorized());
+        }
+    }
+
+    @Test
+    void logoutRejectsMismatchedSessionsAndForgedCookiesWithoutStateChange() throws Exception {
+        String email = register();
+        var first = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        var second = login(csrf(8080), email, PASSWORD).andExpect(status().isOk()).andReturn();
+        Csrf c = csrf(8080);
+        mvc.perform(logoutRequest(c).header("Authorization", "Bearer " + access(first))
+                .cookie(refreshCookie(refreshValue(second)))).andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error.reason").value("TOKEN_INVALID")).andExpect(header().doesNotExist("Set-Cookie"));
+        mvc.perform(logoutRequest(c).cookie(refreshCookie(refreshCodec.issue()))).andExpect(status().isUnauthorized());
+        mvc.perform(logoutRequest(c).cookie(refreshCookie("invalid"))).andExpect(status().isUnauthorized());
+        mvc.perform(logoutRequest(c).cookie(refreshCookie(refreshValue(first)), refreshCookie(refreshValue(second))))
+                .andExpect(status().isUnauthorized());
+        assertThat(c.session().isInvalid()).isFalse();
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + access(first))).andExpect(status().isOk());
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + access(second))).andExpect(status().isOk());
+    }
+
+    @Test
+    void logoutIsIdempotentForMissingCredentialsAndKnownExpiredCookie() throws Exception {
+        var first = login(csrf(8080), register(), PASSWORD).andExpect(status().isOk()).andReturn();
+        UUID sid = UUID.fromString(jwtDecoder.decode(access(first)).getClaimAsString("sid"));
+        jdbc.update("UPDATE refresh_sessions SET created_at=now()-interval '8 days', expires_at=now()-interval '1 day' WHERE id=?", sid);
+        jdbc.update("UPDATE refresh_tokens SET issued_at=now()-interval '8 days', expires_at=now()-interval '1 day' WHERE session_id=?", sid);
+        mvc.perform(logoutRequest(csrf(8080)).cookie(refreshCookie(refreshValue(first))))
+                .andExpect(status().isNoContent());
+        mvc.perform(logoutRequest(csrf(8080))).andExpect(status().isNoContent());
+        assertThat(jdbc.queryForObject("SELECT revoked_at IS NULL FROM refresh_sessions WHERE id=?", Boolean.class, sid)).isTrue();
+    }
+
+    @Test
+    void logoutRequiresOriginCsrfAndValidBearerIfPresent() throws Exception {
+        var first = login(csrf(8080), register(), PASSWORD).andExpect(status().isOk()).andReturn();
+        String raw = refreshValue(first);
+        Csrf c = csrf(8080);
+        mvc.perform(target(post("/api/auth/logout"), 8080).session(c.session()).cookie(refreshCookie(raw))
+                .header("Origin", ORIGIN)).andExpect(status().isForbidden());
+        mvc.perform(target(post("/api/auth/logout"), 8080).session(c.session()).cookie(refreshCookie(raw))
+                .header("Origin", "http://127.0.0.1:5173").header("X-CSRF-Token", c.token()))
+                .andExpect(status().isForbidden());
+        mvc.perform(logoutRequest(c).cookie(refreshCookie(raw)).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isBadRequest());
+        var now = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        var expired = signed(jwtDecoder.decode(access(first)), "foodorder", "foodorder-api",
+                now.minusSeconds(901), now.minusSeconds(1));
+        mvc.perform(logoutRequest(c).cookie(refreshCookie(raw)).header("Authorization", "Bearer " + expired))
+                .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.error.reason").value("TOKEN_EXPIRED"));
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + access(first))).andExpect(status().isOk());
+        mvc.perform(logoutRequest(c).cookie(refreshCookie(raw))).andExpect(status().isNoContent());
+    }
+
+    @Test
+    void concurrentLogoutAndRefreshLeaveNoUsableSession() throws Exception {
+        var first = login(csrf(8080), register(), PASSWORD).andExpect(status().isOk()).andReturn();
+        String raw = refreshValue(first);
+        UUID sid = UUID.fromString(jwtDecoder.decode(access(first)).getClaimAsString("sid"));
+        Csrf refreshCsrf = csrf(8080), logoutCsrf = csrf(8080);
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var a = pool.submit(() -> {
+                ready.countDown();
+                if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Start timeout");
+                return refresh(refreshCsrf, raw).andReturn().getResponse().getStatus();
+            });
+            var b = pool.submit(() -> {
+                ready.countDown();
+                if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Start timeout");
+                return mvc.perform(logoutRequest(logoutCsrf).cookie(refreshCookie(raw))).andReturn().getResponse().getStatus();
+            });
+            try {
+                assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            } finally {
+                start.countDown();
+            }
+            assertThat(a.get(15, TimeUnit.SECONDS)).isIn(200, 401);
+            assertThat(b.get(15, TimeUnit.SECONDS)).isEqualTo(204);
+        }
+        assertThat(jdbc.queryForObject("SELECT revoke_reason FROM refresh_sessions WHERE id=?", String.class, sid)).isEqualTo("LOGOUT");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM refresh_tokens WHERE session_id=? AND consumed_at IS NULL AND revoked_at IS NULL", Long.class, sid)).isZero();
+        mvc.perform(get("/api/users/me").header("Authorization", "Bearer " + access(first))).andExpect(status().isUnauthorized());
+    }
+
+    private MockHttpServletRequestBuilder logoutRequest(Csrf csrf) {
+        return target(post("/api/auth/logout"), 8080).session(csrf.session())
+                .header("Origin", ORIGIN).header("X-CSRF-Token", csrf.token());
     }
 
     private String refreshValue(MvcResult result) {

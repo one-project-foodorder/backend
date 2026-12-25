@@ -1,6 +1,5 @@
 package com.foodorder.auth.service;
 
-import com.foodorder.auth.domain.RefreshSession;
 import com.foodorder.auth.domain.RefreshToken;
 import com.foodorder.auth.repository.RefreshSessionRepository;
 import com.foodorder.auth.repository.RefreshTokenRepository;
@@ -21,14 +20,16 @@ public class RefreshService {
     private final UserRepository users;
     private final AccessTokens accessTokens;
     private final RefreshTokenCodec codec;
+    private final SessionRevocation revocation;
 
     public RefreshService(RefreshSessionRepository sessions, RefreshTokenRepository tokens, UserRepository users,
-                          AccessTokens accessTokens, RefreshTokenCodec codec) {
+                          AccessTokens accessTokens, RefreshTokenCodec codec, SessionRevocation revocation) {
         this.sessions = sessions;
         this.tokens = tokens;
         this.users = users;
         this.accessTokens = accessTokens;
         this.codec = codec;
+        this.revocation = revocation;
     }
 
     /** Expected rejection only: commit any intentional session revocation before returning an error. */
@@ -66,7 +67,7 @@ public class RefreshService {
             throw new Rejected("TOKEN_INVALID");
         }
         if (token.getConsumedAt() != null) {
-            revoke(session, now, "TOKEN_REUSE");
+            revocation.revokeLocked(session, now, "TOKEN_REUSE");
             throw new Rejected("SESSION_REVOKED");
         }
         if (token.getRevokedAt() != null) {
@@ -80,7 +81,7 @@ public class RefreshService {
         }
         var user = users.findById(session.getUserId()).orElseThrow(() -> new Rejected("TOKEN_INVALID"));
         if (!user.isActive()) {
-            revoke(session, now, "ACCOUNT_INACTIVE");
+            revocation.revokeLocked(session, now, "ACCOUNT_INACTIVE");
             throw new Rejected("ACCOUNT_INACTIVE");
         }
 
@@ -95,9 +96,4 @@ public class RefreshService {
                 next, session.getExpiresAt());
     }
 
-    private void revoke(RefreshSession session, Instant now, String reason) {
-        session.revoke(now, reason);
-        tokens.findBySessionIdAndConsumedAtIsNullAndRevokedAtIsNull(session.getId())
-                .ifPresent(token -> token.revoke(now));
-    }
 }
