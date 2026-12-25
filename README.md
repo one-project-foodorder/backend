@@ -49,5 +49,5 @@ Gradle Wrapper 생성 이후 동일한 하위 셸에서 `./gradlew --version`, `
 
 - HS256 서명 키는 `FOODORDER_JWT_KEY_BASE64`에 32바이트 이상 난수의 표준 Base64를 지정한다. 누락/잘못된 키는 기동 실패로 처리한다.
 - 승인된 Mac 로컬 전용 파일 `.env.auth-local`은 Git 제외 및 0600 권한으로 관리한다. 기존 키를 덮어쓰거나 커밋하지 않는다. 직접 실행할 하위 셸에서 DB 설정과 함께 `set -a; source .env.auth-local; set +a`로 로드한다. 자동 테스트는 별도 난수 키를 쓰므로 로컬 키 로드가 필요 없다.
-- 통합 Compose에는 별도의 키와 `FOODORDER_CSRF_COOKIE_NAME`, `FOODORDER_REFRESH_COOKIE_NAME`을 지정해야 한다. 현재 통합 실행 설정은 아직 수정하지 않았으므로 새 JAR로 재시작하기 전 별도 키 설정/검증 필요. HTTPS에서는 두 Secure 설정을 true로 지정한다.
+- 통합 Compose에는 별도의 키와 `FOODORDER_CSRF_COOKIE_NAME`, `FOODORDER_REFRESH_COOKIE_NAME`을 지정해야 한다. 통합 Compose의 별도 키/쿠키 설정 및 Mac 동일 오리진 A01~A07 HTTP 검증을 완료했다. 실행 방법은 infra README를 참조한다. HTTPS에서는 두 Secure 설정을 true로 지정한다.
 - 로그인 성공 시 기존 CSRF 세션 무효화, 이후 인증 POST 전 A01 재호출. A04 갱신은 본문/Authorization 없이 Refresh 쿠키와 CSRF/Origin을 사용하며 CSRF 세션은 유지한다. A05 로그아웃은 Refresh 쿠키 또는 유효 Access로 동일 세션만 폐기하며 CSRF 세션을 무효화한다. 프론트 메모리·탭 조정 및 로그인 제한/운영 동시 부하 검증은 후속 작업.
